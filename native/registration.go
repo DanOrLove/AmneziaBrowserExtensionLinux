@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const nativeHostName = "com.amnezia.browser_vpn"
@@ -24,84 +25,129 @@ type nativeHostManifest struct {
 	AllowedOrigins []string `json:"allowed_origins"`
 }
 
-func registerNativeHost(uninstall bool) error {
-	executable, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("cannot locate the native host: %w", err)
+// extensionIDFromKey повторяет алгоритм Chrome: SHA-256 от ключа расширения,
+// первые 16 байт, каждый полубайт превращается в букву a..p.
+func extensionIDFromKey(publicKey string) (string, error) {
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(publicKey))
+	if err != nil || len(key) == 0 {
+		return "", errors.New("manifest.json расширения должен содержать корректный base64-ключ key")
 	}
-	nativeDir := filepath.Dir(executable)
+	checksum := sha256.Sum256(key)
+	builder := make([]byte, 0, 32)
+	for _, value := range checksum[:16] {
+		builder = append(builder, 'a'+value>>4, 'a'+value&0x0f)
+	}
+	return string(builder), nil
+}
+
+// nativeHostManifestPaths возвращает файлы манифестов Native Messaging для
+// браузеров на Chromium текущего пользователя.
+func nativeHostManifestPaths() ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return fmt.Errorf("cannot locate the current user's home directory: %w", err)
+		return nil, fmt.Errorf("cannot locate the current user's home directory: %w", err)
 	}
 	configHome := os.Getenv("XDG_CONFIG_HOME")
 	if configHome == "" || !filepath.IsAbs(configHome) {
 		configHome = filepath.Join(home, ".config")
 	}
 	manifestName := nativeHostName + ".json"
-	manifestPaths := make([]string, 0, 6)
-	for _, browserPath := range []string{
+	browsers := []string{
 		"google-chrome",
 		"google-chrome-for-testing",
 		"chromium",
 		"microsoft-edge",
 		filepath.Join("BraveSoftware", "Brave-Browser"),
 		"vivaldi",
-	} {
-		manifestPaths = append(manifestPaths, filepath.Join(
-			configHome, browserPath, "NativeMessagingHosts", manifestName,
-		))
+	}
+	paths := make([]string, 0, len(browsers))
+	for _, browser := range browsers {
+		paths = append(paths, filepath.Join(configHome, browser, "NativeMessagingHosts", manifestName))
+	}
+	return paths, nil
+}
+
+func registerNativeHost(uninstall bool) error {
+	paths, err := nativeHostManifestPaths()
+	if err != nil {
+		return err
 	}
 
 	if uninstall {
-		for _, path := range manifestPaths {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("cannot remove Native Messaging manifest %q: %w", path, err)
+		removed := 0
+		for _, path := range paths {
+			if removeErr := os.Remove(path); removeErr == nil {
+				removed++
+			} else if !errors.Is(removeErr, os.ErrNotExist) {
+				return fmt.Errorf("cannot remove Native Messaging manifest %q: %w", path, removeErr)
 			}
 		}
-		fmt.Println("Native Messaging registration removed for Chrome, Chrome for Testing, Chromium, Edge, Brave, and Vivaldi.")
+		fmt.Printf("Native Messaging registration removed (files deleted: %d).\n", removed)
 		return nil
 	}
 
-	keyBytes, err := os.ReadFile(filepath.Join(nativeDir, "..", "extension", "manifest.json"))
+	executable, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("cannot read extension/manifest.json: %w", err)
+		return fmt.Errorf("cannot locate the native host: %w", err)
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
+		executable = resolved
+	}
+	executable, err = filepath.Abs(executable)
+	if err != nil {
+		return fmt.Errorf("cannot resolve the native host path: %w", err)
+	}
+
+	// ID берём из установленной копии расширения: <app>/native/../extension/manifest.json
+	extensionManifest := filepath.Join(filepath.Dir(executable), "..", "extension", "manifest.json")
+	keyBytes, err := os.ReadFile(extensionManifest)
+	if err != nil {
+		return fmt.Errorf("cannot read extension/manifest.json (%s): %w", extensionManifest, err)
 	}
 	var extension extensionSigningKey
 	if err := json.Unmarshal(keyBytes, &extension); err != nil {
 		return fmt.Errorf("cannot parse extension/manifest.json: %w", err)
 	}
-	key, err := base64.StdEncoding.DecodeString(extension.Key)
-	if err != nil || len(key) == 0 {
-		return errors.New("extension/manifest.json must contain a valid base64 signing key")
+	extensionID, err := extensionIDFromKey(extension.Key)
+	if err != nil {
+		return err
 	}
-	checksum := sha256.Sum256(key)
-	extensionID := make([]byte, 0, 32)
-	for _, value := range checksum[:16] {
-		extensionID = append(extensionID, 'a'+value>>4, 'a'+value&0x0f)
-	}
+
 	manifestBytes, err := json.Marshal(nativeHostManifest{
 		Name:           nativeHostName,
 		Description:    "Local AmneziaWG SOCKS5 tunnel for Chromium on Linux",
 		Path:           executable,
 		Type:           "stdio",
-		AllowedOrigins: []string{"chrome-extension://" + string(extensionID) + "/"},
+		AllowedOrigins: []string{"chrome-extension://" + extensionID + "/"},
 	})
 	if err != nil {
 		return fmt.Errorf("cannot create Native Messaging manifest: %w", err)
 	}
-	if err := os.Chmod(executable, 0700); err != nil {
+	if err := os.Chmod(executable, 0o700); err != nil {
 		return fmt.Errorf("cannot make the native host executable: %w", err)
 	}
-	for _, path := range manifestPaths {
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return fmt.Errorf("cannot create Native Messaging directory %q: %w", filepath.Dir(path), err)
+
+	written := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if mkdirErr := os.MkdirAll(filepath.Dir(path), 0o700); mkdirErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: cannot create %q: %v\n", filepath.Dir(path), mkdirErr)
+			continue
 		}
-		if err := os.WriteFile(path, manifestBytes, 0600); err != nil {
-			return fmt.Errorf("cannot write Native Messaging manifest %q: %w", path, err)
+		if writeErr := os.WriteFile(path, manifestBytes, 0o600); writeErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: cannot write %q: %v\n", path, writeErr)
+			continue
 		}
+		written = append(written, path)
 	}
-	fmt.Println("Native Messaging host registered for Chrome, Chrome for Testing, Chromium, Edge, Brave, and Vivaldi (current Linux user).")
-	fmt.Printf("Host path: %s\n", executable)
+	if len(written) == 0 {
+		return errors.New("cannot write any Native Messaging manifest; check permissions in the browser configuration directories")
+	}
+
+	fmt.Printf("Native Messaging host registered for the current user (%d directories):\n", len(written))
+	for _, path := range written {
+		fmt.Printf("  %s\n", path)
+	}
+	fmt.Printf("Extension ID: %s\n", extensionID)
+	fmt.Printf("Host path:    %s\n", executable)
 	return nil
 }

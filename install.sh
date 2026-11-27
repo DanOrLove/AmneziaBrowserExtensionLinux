@@ -1,190 +1,392 @@
 #!/usr/bin/env bash
+# Установщик Amnezia Browser VPN для Linux.
+#
+# Один запуск делает всё: проверяет систему, при необходимости сам скачивает
+# официальный Go, собирает Native Messaging host, регистрирует его в браузерах
+# на Chromium и подсказывает, как подключить расширение.
+#
+#   ./install.sh                       обычная установка
+#   ./install.sh --load-extension      сразу открыть браузер с расширением
+#   ./install.sh --check-config a.conf проверить профиль после установки
+#   ./install.sh --uninstall           удаление
 set -euo pipefail
 
-PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [[ "$(uname -s)" != "Linux" ]]; then
-  echo "This installer is for Linux." >&2
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/native/common.sh"
+APP_DIR="$APP_DATA_DIR"
+LOG_FILE="$APP_DIR/install.log"
+MIN_GO_MINOR=25
+
+OFFLINE=0
+NO_EXTENSION=0
+LOAD_EXTENSION=0
+GO_PATH=""
+GOPROXY_OVERRIDE=""
+FRESH_GO=0
+CHECK_CONFIG=""
+
+usage() {
+  cat <<'USAGE'
+Установщик Amnezia Browser VPN для Linux
+
+Использование: ./install.sh [параметры]
+
+  --load-extension     открыть браузер с уже подключённым расширением (--load-extension)
+  --no-extension       установить только Native Messaging host
+  --check-config ФАЙЛ  разобрать профиль .conf после установки (host check)
+  --go ПУТЬ            использовать указанный go (по умолчанию ищется сам и скачивается)
+  --goproxy АДРЕС      свой GOPROXY, например https://goproxy.io,direct
+  --fresh-go           скачать Go заново, даже если подходящая версия уже есть
+  --offline            не обращаться к интернету (нужны заранее скачанные Go и модули)
+  --uninstall          удалить установку
+  -h, --help           эта справка
+USAGE
+}
+
+# --- вывод -------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RESET="$(printf '\033[0m')"; C_BOLD="$(printf '\033[1m')"
+  C_DIM="$(printf '\033[2m')"; C_GREEN="$(printf '\033[32m')"
+  C_YELLOW="$(printf '\033[33m')"; C_RED="$(printf '\033[31m')"
+  C_CYAN="$(printf '\033[36m')"
+else
+  C_RESET=''; C_BOLD=''; C_DIM=''; C_GREEN=''; C_YELLOW=''; C_RED=''; C_CYAN=''
+fi
+
+log() {
+  local level="$1" message="$2"
+  mkdir -p "$APP_DIR" 2>/dev/null || true
+  echo "$(date '+%Y-%m-%d %H:%M:%S') [$level] $message" >>"$LOG_FILE" 2>/dev/null || true
+}
+step()  { echo; echo "${C_CYAN}[$1]${C_RESET} $2"; log "INFO" "--- $1: $2"; }
+info()  { echo "      $*"; log "INFO" "$*"; }
+ok()    { echo "  ${C_GREEN}OK${C_RESET}  $*"; log "OK" "$*"; }
+warn()  { echo "  ${C_YELLOW}!!${C_RESET}  $*"; log "WARN" "$*"; }
+die() {
+  echo >&2
+  echo "  ${C_RED}Ошибка:${C_RESET} $*" >&2
+  echo >&2
+  log "ERROR" "$*"
   exit 1
-fi
-APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/AmneziaBrowserVPN"
-APP_DIR="$(mkdir -p "$APP_DIR" && cd "$APP_DIR" && pwd)"
+}
 
-if [[ "${1:-}" == "--uninstall" ]]; then
-  command -v python3 >/dev/null 2>&1 || { echo "python3 is required to uninstall." >&2; exit 1; }
-  if [[ -x "$APP_DIR/native/AmneziaBrowserVpnHost" ]]; then
-    bash "$APP_DIR/native/install.sh" --uninstall
-  fi
-  if [[ -f "$APP_DIR/extension/manifest.json" ]]; then
-    extension_id="$(python3 - "$APP_DIR/extension/manifest.json" <<'PY'
-import base64, hashlib, json, sys
-key = base64.b64decode(json.load(open(sys.argv[1]))["key"])
-print("".join(chr(ord("a") + nibble) for byte in hashlib.sha256(key).digest()[:16] for nibble in (byte >> 4, byte & 15)))
-PY
-)"
-    declare -a metadata_files=(
-      "/opt/google/chrome/extensions/$extension_id.json"
-      "/usr/share/google-chrome/extensions/$extension_id.json"
-      "/usr/share/chromium/extensions/$extension_id.json"
-      "/usr/share/chromium-browser/extensions/$extension_id.json"
-      "/usr/lib/chromium/extensions/$extension_id.json"
-      "/usr/lib/chromium-browser/extensions/$extension_id.json"
-      "/opt/microsoft/msedge/extensions/$extension_id.json"
-      "/opt/brave.com/brave/extensions/$extension_id.json"
-      "/opt/vivaldi/extensions/$extension_id.json"
-    )
-    for metadata_file in "${metadata_files[@]}"; do
-      if [[ -f "$metadata_file" ]]; then
-        sudo rm -f "$metadata_file"
-      fi
-    done
-  fi
-  rm -rf "$APP_DIR"
-  echo "Amnezia Browser VPN was uninstalled. Restart the browser to finish removing the extension."
-  exit 0
-fi
-
-for required in go openssl python3; do
-  if ! command -v "$required" >/dev/null 2>&1; then
-    echo "Required command not found: $required" >&2
-    exit 1
-  fi
+# --- параметры ----------------------------------------------------------------
+while (( $# > 0 )); do
+  case "$1" in
+    --load-extension) LOAD_EXTENSION=1 ;;
+    --no-extension) NO_EXTENSION=1 ;;
+    --check-config) shift; [[ $# -gt 0 ]] || die "--check-config требует путь к .conf"; CHECK_CONFIG="$1" ;;
+    --go) shift; [[ $# -gt 0 ]] || die "--go требует путь"; GO_PATH="$1" ;;
+    --goproxy) shift; [[ $# -gt 0 ]] || die "--goproxy требует значение"; GOPROXY_OVERRIDE="$1" ;;
+    --fresh-go) FRESH_GO=1 ;;
+    --offline) OFFLINE=1 ;;
+    --uninstall) exec bash "$SCRIPT_DIR/uninstall.sh" ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage; die "Неизвестный параметр: $1" ;;
+  esac
+  shift
 done
-command -v sudo >/dev/null 2>&1 || { echo "sudo is required to install the extension for a system browser." >&2; exit 1; }
 
-cd "$PROJECT_DIR"
-echo "Building the Linux Native Messaging host..."
-bash ./native/build.sh
-
-# Keep the installed host and extension in a stable user data directory, so
-# the user can remove the downloaded source folder after installation.
-rm -rf "$APP_DIR/extension"
-cp -a "$PROJECT_DIR/extension" "$APP_DIR/extension"
-mkdir -p "$APP_DIR/native"
-install -m 700 "$PROJECT_DIR/native/AmneziaBrowserVpnHost" "$APP_DIR/native/AmneziaBrowserVpnHost"
-
-KEY_FILE="$APP_DIR/extension.pem"
-if [[ ! -s "$KEY_FILE" ]]; then
-  echo "Creating a local signing key for this installation..."
-  openssl genrsa -out "$KEY_FILE" 2048 2>/dev/null
-fi
-chmod 600 "$KEY_FILE"
-PUBLIC_KEY="$(openssl pkey -in "$KEY_FILE" -pubout -outform DER 2>/dev/null | base64 | tr -d '\n')"
-python3 - "$PROJECT_DIR/extension" "$APP_DIR/extension/manifest.json" "$PUBLIC_KEY" "$APP_DIR/install-state.json" <<'PY'
-import hashlib
-import json
-import sys
-from pathlib import Path
-
-source_dir, manifest_name, public_key, state_name = sys.argv[1:]
-source_dir, manifest_path, state_path = Path(source_dir), Path(manifest_name), Path(state_name)
-manifest = json.loads(manifest_path.read_text())
-version = manifest["version"]
-source_hash = hashlib.sha256()
-for path in sorted(source_dir.rglob("*")):
-    if path.is_file():
-        source_hash.update(path.relative_to(source_dir).as_posix().encode())
-        source_hash.update(path.read_bytes())
-source_hash = source_hash.hexdigest()
-
-if state_path.exists():
-    previous = json.loads(state_path.read_text())
-    if previous.get("source_hash") == source_hash:
-        version = previous["version"]
-    else:
-        previous_version = tuple(map(int, previous["version"].split(".")))
-        current_version = tuple(map(int, version.split(".")))
-        width = max(len(previous_version), len(current_version))
-        previous_version += (0,) * (width - len(previous_version))
-        current_version += (0,) * (width - len(current_version))
-        if current_version <= previous_version:
-            bumped = list(previous_version)
-            bumped[-1] += 1
-            version = ".".join(map(str, bumped))
-manifest["key"] = public_key
-manifest["version"] = version
-manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-state_path.write_text(json.dumps({"source_hash": source_hash, "version": version}) + "\n")
-PY
-
-browser=""
-for candidate in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge microsoft-edge-stable brave-browser brave-browser-stable vivaldi vivaldi-stable; do
-  if command -v "$candidate" >/dev/null 2>&1; then
-    browser="$(command -v "$candidate")"
-    break
+fetch() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --max-time 120 "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- --timeout=120 "$url"
+  else
+    return 1
   fi
-done
-if [[ -z "$browser" ]]; then
-  echo "No supported browser was found (Chrome, Chromium, Edge, Brave, or Vivaldi)." >&2
-  echo "The native host was built and copied to $APP_DIR, but is not registered yet. Install a supported browser, then rerun this script." >&2
-  exit 1
-fi
+}
 
-echo "Packaging the extension with $browser..."
-"$browser" "--pack-extension=$APP_DIR/extension" "--pack-extension-key=$KEY_FILE" >/dev/null 2>&1
-if [[ ! -s "$APP_DIR/extension.crx" ]]; then
-  echo "The browser did not create $APP_DIR/extension.crx." >&2
-  exit 1
-fi
-chmod 644 "$APP_DIR/extension.crx"
+download() {
+  local url="$1" out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 --max-time 900 -o "$out" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --tries=3 --timeout=60 -O "$out" "$url"
+  else
+    die "Нужен curl или wget."
+  fi
+}
 
-echo "Registering the native host for this user..."
-# The source install helper is copied next to the executable so its manifest
-# lookup resolves the installed extension, not the downloaded checkout.
-install -m 700 "$PROJECT_DIR/native/install.sh" "$APP_DIR/native/install.sh"
-bash "$APP_DIR/native/install.sh"
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    armv7l|armv7*) echo "armv6l" ;;
+    i386|i686) echo "386" ;;
+    *) echo "" ;;
+  esac
+}
 
-extension_id="$(python3 - "$APP_DIR/extension/manifest.json" <<'PY'
-import base64, hashlib, json, sys
-key = base64.b64decode(json.load(open(sys.argv[1]))["key"])
-print("".join(chr(ord("a") + nibble) for byte in hashlib.sha256(key).digest()[:16] for nibble in (byte >> 4, byte & 15)))
-PY
-)"
+go_parts() {
+  local raw
+  raw="$("$1" version 2>/dev/null | awk '{print $2}')" || return 1
+  [[ "$raw" =~ go([0-9]+)\.([0-9]+) ]] || return 1
+  echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+}
 
-declare -a extension_dirs=()
-case "$(basename "$browser")" in
-  google-chrome*|google-chrome-for-testing)
-    if [[ -d /opt/google/chrome ]]; then extension_dirs+=(/opt/google/chrome/extensions); fi
-    if [[ -d /usr/share/google-chrome ]]; then extension_dirs+=(/usr/share/google-chrome/extensions); fi
-    ;;
-  chromium|chromium-browser)
-    for root in /usr/share/chromium /usr/share/chromium-browser /usr/lib/chromium /usr/lib/chromium-browser; do
-      [[ -d "$root" ]] && extension_dirs+=("$root/extensions")
-    done
-    ;;
-  microsoft-edge*) [[ -d /opt/microsoft/msedge ]] && extension_dirs+=(/opt/microsoft/msedge/extensions) ;;
-  brave-browser*) [[ -d /opt/brave.com/brave ]] && extension_dirs+=(/opt/brave.com/brave/extensions) ;;
-  vivaldi*) [[ -d /opt/vivaldi ]] && extension_dirs+=(/opt/vivaldi/extensions) ;;
-esac
+go_is_new_enough() {
+  local go_bin="$1" parts major minor
+  parts="$(go_parts "$go_bin")" || return 1
+  major="$(echo "$parts" | cut -d' ' -f1)"
+  minor="$(echo "$parts" | cut -d' ' -f2)"
+  [[ -n "$major" && -n "$minor" ]] || return 1
+  (( major > 1 || (major == 1 && minor >= MIN_GO_MINOR) ))
+}
 
-if (( ${#extension_dirs[@]} == 0 )); then
-  echo "Could not find this browser's system extension directory; automatic extension registration is unavailable." >&2
-  echo "The native host is installed. Load this folder via the browser's Load unpacked option: $APP_DIR/extension" >&2
-  exit 1
-fi
+# ID расширения = SHA-256 от base64-ключа, первые 16 байт, 0..f -> a..p.
+extension_id_from_manifest() {
+  local manifest="$1" key hex
+  [[ -f "$manifest" ]] || return 1
+  key="$(tr -d '\r\n\t ' <"$manifest" \
+    | grep -o '"key"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | head -n1 \
+    | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//')"
+  [[ -n "$key" ]] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    hex="$(printf '%s' "$key" | base64 -d 2>/dev/null | sha256sum | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    hex="$(printf '%s' "$key" | base64 -d 2>/dev/null | shasum -a 256 | awk '{print $1}')"
+  else
+    return 1
+  fi
+  [[ "$hex" =~ ^[0-9a-f]{32,} ]] || return 1
+  printf '%s' "${hex:0:32}" | tr '0-9a-f' 'a-p'
+}
 
-echo "Installing the extension for the current Linux browser (administrator permission may be requested)..."
-sudo -v
-for extension_dir in "${extension_dirs[@]}"; do
-  metadata="$(python3 - "$APP_DIR/extension.crx" "$APP_DIR/extension/manifest.json" <<'PY'
-import json, sys
-manifest = json.load(open(sys.argv[2]))
-print(json.dumps({"external_crx": sys.argv[1], "external_version": manifest["version"]}))
-PY
-)"
-  sudo install -d -m 755 "$extension_dir"
-  printf '%s\n' "$metadata" | sudo tee "$extension_dir/$extension_id.json" >/dev/null
-  sudo chmod 644 "$extension_dir/$extension_id.json"
+copy_to_clipboard() {
+  local text="$1"
+  if command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$text" | wl-copy 2>/dev/null && return 0
+  fi
+  if command -v xclip >/dev/null 2>&1; then
+    printf '%s' "$text" | xclip -selection clipboard 2>/dev/null && return 0
+  fi
+  if command -v xsel >/dev/null 2>&1; then
+    printf '%s' "$text" | xsel --clipboard --input 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+browser_url() {
+  case "$(basename "$1")" in
+    microsoft-edge*) echo "edge://extensions" ;;
+    brave-browser*) echo "brave://extensions" ;;
+    vivaldi*) echo "vivaldi://extensions" ;;
+    *) echo "chrome://extensions" ;;
+  esac
+}
+
+# --- 1. Проверки ---------------------------------------------------------------
+[[ "$(uname -s)" == "Linux" ]] || die "Этот установщик предназначен для Linux."
+(( BASH_VERSINFO[0] >= 4 )) || die "Нужен bash 4 или новее."
+
+DOWNLOAD_ARCH="$(detect_arch)"
+[[ -n "$DOWNLOAD_ARCH" ]] || die "Неподдерживаемая архитектура: $(uname -m). Нужны x86_64, aarch64, armv7 или i386."
+for tool in tar uname; do
+  command -v "$tool" >/dev/null 2>&1 || die "Не найдена команда $tool."
 done
 
 echo
-echo "Installation is complete. The extension will appear when the browser next starts."
-echo "If it is already open, restart it to load the extension."
-echo "Installed app files: $APP_DIR"
+echo "${C_DIM}====================================================${C_RESET}"
+echo " ${C_BOLD}Amnezia Browser VPN · установка для Linux${C_RESET}"
+echo "${C_DIM}====================================================${C_RESET}"
+info "Папка проекта: $SCRIPT_DIR"
+log "INFO" "старт установки, архитектура $DOWNLOAD_ARCH"
 
-case "$(basename "$browser")" in
-  microsoft-edge*) browser_url="edge://extensions" ;;
-  brave-browser*) browser_url="brave://extensions" ;;
-  vivaldi*) browser_url="vivaldi://extensions" ;;
-  *) browser_url="chrome://extensions" ;;
-esac
-"$browser" "$browser_url" >/dev/null 2>&1 &
+[[ -f "$SCRIPT_DIR/extension/manifest.json" ]] || die "В проекте нет extension/manifest.json. Распакуйте архив репозитория целиком."
+
+step "1/6" "Проверка доступа в интернет"
+if (( OFFLINE )); then
+  warn "Режим --offline: сеть не проверяется."
+elif command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+  if fetch "https://go.dev/dl/?mode=json" >/dev/null 2>&1; then
+    ok "go.dev доступен."
+  elif fetch "https://proxy.golang.org" >/dev/null 2>&1; then
+    warn "go.dev недоступен, но модули Go могут скачаться."
+  else
+    warn "Интернет недоступен. Если Go и модули уже скачаны, установка продолжится."
+  fi
+else
+  warn "Нет curl и wget: скачивание зависимостей недоступно."
+fi
+
+# --- Go -----------------------------------------------------------------------
+step "2/6" "Подготовка Go"
+CACHED_GO="$APP_DIR/tools/go/bin/go"
+GO_BIN=""
+if [[ -n "$GO_PATH" ]]; then
+  [[ -x "$GO_PATH" ]] || die "Не найден исполняемый файл Go: $GO_PATH"
+  GO_BIN="$GO_PATH"
+  ok "Использую указанный Go: $GO_BIN"
+elif (( ! FRESH_GO )) && [[ -x "$CACHED_GO" ]] && go_is_new_enough "$CACHED_GO"; then
+  GO_BIN="$CACHED_GO"
+  ok "Использую ранее скачанный Go ($("$GO_BIN" version | awk '{print $3}'))."
+elif (( ! FRESH_GO )) && command -v go >/dev/null 2>&1 && go_is_new_enough "$(command -v go)"; then
+  GO_BIN="$(command -v go)"
+  ok "Использую Go из системы ($("$GO_BIN" version | awk '{print $3}'))."
+else
+  (( OFFLINE )) && die "Go 1.25+ не найден, а установлен режим --offline. Скачайте Go: https://go.dev/dl/"
+  info "Подходящий Go не найден — скачиваю официальную сборку."
+  GO_JSON="$(fetch "https://go.dev/dl/?mode=json" || fetch "https://golang.google.cn/dl/?mode=json" || true)"
+  [[ -n "$GO_JSON" ]] || die "Не удалось получить список версий Go с go.dev."
+  GO_VERSION="$(echo "$GO_JSON" | grep -m1 -o '"version": *"[^"]*"' | sed -e 's/.*"\(go[0-9.]*\)".*/\1/' || true)"
+  [[ -n "$GO_VERSION" ]] || die "Не удалось определить последнюю версию Go."
+  GO_FILE="$GO_VERSION.linux-$DOWNLOAD_ARCH.tar.gz"
+  GO_SHA="$(echo "$GO_JSON" | grep -A6 -F "\"filename\": \"$GO_FILE\"" | grep -m1 -o '"sha256": *"[a-f0-9]*"' | sed -e 's/.*"\([a-f0-9]*\)".*/\1/' || true)"
+  info "Версия $GO_VERSION (linux/$DOWNLOAD_ARCH)"
+
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  download "https://go.dev/dl/$GO_FILE" "$TMP_DIR/go.tar.gz" || die "Не удалось скачать $GO_FILE."
+  if [[ -n "$GO_SHA" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      ACTUAL_SHA="$(sha256sum "$TMP_DIR/go.tar.gz" | awk '{print $1}')"
+      [[ "$ACTUAL_SHA" == "$GO_SHA" ]] || die "Контрольная сумма SHA-256 не совпала. Загрузка отменена."
+      ok "Контрольная сумма SHA-256 совпала."
+    else
+      warn "sha256sum не найден: пропускаю проверку контрольной суммы."
+    fi
+  else
+    warn "Не удалось получить SHA-256 из API: проверка пропущена."
+  fi
+
+  tar -C "$TMP_DIR" -xzf "$TMP_DIR/go.tar.gz" || die "Не удалось распаковать архив Go."
+  [[ -x "$TMP_DIR/go/bin/go" ]] || die "В архиве нет go/bin/go."
+  mkdir -p "$APP_DIR/tools"
+  rm -rf "$APP_DIR/tools/go"
+  mv "$TMP_DIR/go" "$APP_DIR/tools/go"
+  GO_BIN="$APP_DIR/tools/go/bin/go"
+  chmod +x "$GO_BIN"
+  ok "Go установлен в $APP_DIR/tools/go"
+fi
+
+export GOPATH="$APP_DIR/go"
+export GOCACHE="$APP_DIR/go-cache"
+export CGO_ENABLED=0
+mkdir -p "$GOPATH" "$GOCACHE"
+
+# --- Сборка -------------------------------------------------------------------
+step "3/6" "Сборка локального компонента"
+info "Проверяю запущенный туннель..."
+stop_tunnel
+if (( OFFLINE )); then
+  info "Режим --offline: пропускаю загрузку модулей."
+else
+  MODULE_OK=0
+  for proxy in "$GOPROXY_OVERRIDE" "" "https://proxy.golang.org,direct" "https://goproxy.io,direct" "https://goproxy.cn,direct"; do
+    if [[ -n "$proxy" ]]; then
+      export GOPROXY="$proxy"
+      label="$proxy"
+    else
+      unset GOPROXY
+      label="по умолчанию"
+    fi
+    info "Модули Go ($label)..."
+    if (cd "$SCRIPT_DIR/native" && "$GO_BIN" mod download >>"$LOG_FILE" 2>&1); then
+      MODULE_OK=1
+      break
+    fi
+    warn "Не удалось скачать модули через $label."
+  done
+  (( MODULE_OK )) || die "Не удалось скачать Go-модули. Проверьте интернет или укажите --goproxy."
+  ok "Зависимости загружены."
+fi
+
+GO_BIN="$GO_BIN" bash "$SCRIPT_DIR/native/build.sh" || die "Сборка завершилась ошибкой."
+BUILT_HOST="$SCRIPT_DIR/native/AmneziaBrowserVpnHost"
+[[ -x "$BUILT_HOST" ]] || die "Сборка не создала исполняемый файл."
+
+# --- Установка файлов -----------------------------------------------------------
+step "4/6" "Установка файлов"
+stop_tunnel
+mkdir -p "$APP_DIR/native"
+rm -rf "$APP_DIR/extension"
+cp -a "$SCRIPT_DIR/extension" "$APP_DIR/extension"
+install -m 700 "$BUILT_HOST" "$APP_DIR/native/AmneziaBrowserVpnHost"
+install -m 700 "$SCRIPT_DIR/native/install.sh" "$APP_DIR/native/install.sh"
+chmod +x "$APP_DIR/native/install.sh"
+ok "Компоненты установлены в $APP_DIR"
+
+# --- Регистрация ----------------------------------------------------------------
+step "5/6" "Регистрация Native Messaging"
+"$APP_DIR/native/AmneziaBrowserVpnHost" install || die "Не удалось зарегистрировать Native Messaging host."
+
+EXTENSION_ID="$(extension_id_from_manifest "$APP_DIR/extension/manifest.json" || true)"
+if [[ -n "$EXTENSION_ID" ]]; then
+  ok "ID расширения: $EXTENSION_ID"
+else
+  warn "Не удалось вычислить ID расширения (нужны base64 и sha256sum/shasum)."
+fi
+
+# --- Расширение ------------------------------------------------------------------
+step "6/6" "Подключение расширения"
+if (( NO_EXTENSION )); then
+  info "Режим --no-extension: останавливаюсь на Native Messaging."
+else
+  BROWSER=""
+  for candidate in google-chrome google-chrome-stable chromium chromium-browser microsoft-edge microsoft-edge-stable brave-browser brave-browser-stable vivaldi vivaldi-stable; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      BROWSER="$(command -v "$candidate")"
+      break
+    fi
+  done
+
+  if copy_to_clipboard "$APP_DIR/extension"; then
+    ok "Путь к папке extension скопирован в буфер обмена."
+  else
+    info "Буфер обмена недоступен (нет wl-copy/xclip/xsel) — путь ниже."
+  fi
+
+  if [[ -z "$BROWSER" ]]; then
+    warn "Браузер на Chromium не найден. Установите Chrome/Chromium и запустите установщик снова."
+  else
+    info "Браузер: $BROWSER"
+    BROWSER_RUNNING=0
+    if command -v pgrep >/dev/null 2>&1 && pgrep -f "$(basename "$BROWSER")" >/dev/null 2>&1; then
+      BROWSER_RUNNING=1
+    fi
+    if (( LOAD_EXTENSION )); then
+      if (( BROWSER_RUNNING )); then
+        warn "Браузер уже запущен: --load-extension не сработает, загрузите расширение вручную."
+      else
+        "$BROWSER" --load-extension="$APP_DIR/extension" >/dev/null 2>&1 &
+        ok "Браузер запущен с расширением (--load-extension)."
+      fi
+    else
+      "$BROWSER" "$(browser_url "$BROWSER")" >/dev/null 2>&1 &
+      ok "Открыл $(browser_url "$BROWSER")."
+    fi
+  fi
+fi
+
+# --- Проверка конфига (необязательно) --------------------------------------------
+if [[ -n "$CHECK_CONFIG" ]]; then
+  echo
+  info "Проверка профиля $CHECK_CONFIG:"
+  if "$APP_DIR/native/AmneziaBrowserVpnHost" check "$CHECK_CONFIG"; then
+    ok "Профиль разобран, host готов его использовать."
+  else
+    warn "Профиль не подходит: смотрите сообщение выше."
+  fi
+fi
+
+# --- Итог ------------------------------------------------------------------------
+echo
+echo "  ${C_BOLD}Установка завершена.${C_RESET}"
+echo
+echo "  Компонент:     $APP_DIR/native/AmneziaBrowserVpnHost"
+[[ -n "$EXTENSION_ID" ]] && echo "  ID расширения: $EXTENSION_ID"
+echo "  Папка:         $APP_DIR/extension"
+echo "  Журнал:        $LOG_FILE"
+echo "  Удаление:      ./uninstall.sh"
+echo
+echo "  Последний шаг — подключить расширение в браузере:"
+echo "    1. Откройте chrome://extensions (или edge://extensions)."
+echo "    2. Включите «Режим разработчика»."
+echo "    3. «Загрузить распакованное расширение» → $APP_DIR/extension"
+echo "       (путь уже в буфере обмена: Ctrl+V)"
+echo "    4. Подтвердите разрешения (прокси, приватность, native messaging)."
+echo
+log "OK" "установка завершена: id=${EXTENSION_ID:-unknown}"
