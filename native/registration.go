@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -25,6 +26,24 @@ type nativeHostManifest struct {
 	AllowedOrigins []string `json:"allowed_origins"`
 }
 
+// browserConfigDirs — каталоги профилей браузеров на Chromium внутри XDG_CONFIG_HOME.
+// Имена совпадают с путями, которые браузеры читают на Linux:
+// ~/.config/google-chrome/NativeMessagingHosts/ и т.д.
+var browserConfigDirs = []struct {
+	Dir         string
+	Executables []string
+}{
+	{Dir: "google-chrome", Executables: []string{"google-chrome", "google-chrome-stable"}},
+	{Dir: "google-chrome-for-testing", Executables: []string{"google-chrome-for-testing"}},
+	{Dir: "google-chrome-beta", Executables: []string{"google-chrome-beta"}},
+	{Dir: "google-chrome-dev", Executables: []string{"google-chrome-dev", "google-chrome-unstable"}},
+	{Dir: "google-chrome-unstable", Executables: []string{"google-chrome-unstable"}},
+	{Dir: "chromium", Executables: []string{"chromium", "chromium-browser"}},
+	{Dir: "microsoft-edge", Executables: []string{"microsoft-edge", "microsoft-edge-stable"}},
+	{Dir: filepath.Join("BraveSoftware", "Brave-Browser"), Executables: []string{"brave-browser", "brave-browser-stable"}},
+	{Dir: "vivaldi", Executables: []string{"vivaldi", "vivaldi-stable"}},
+}
+
 // extensionIDFromKey повторяет алгоритм Chrome: SHA-256 от ключа расширения,
 // первые 16 байт, каждый полубайт превращается в букву a..p.
 func extensionIDFromKey(publicKey string) (string, error) {
@@ -40,40 +59,58 @@ func extensionIDFromKey(publicKey string) (string, error) {
 	return string(builder), nil
 }
 
-// nativeHostManifestPaths возвращает файлы манифестов Native Messaging для
-// браузеров на Chromium текущего пользователя.
-func nativeHostManifestPaths() ([]string, error) {
+func configHomeDir() (string, error) {
+	if configHome := os.Getenv("XDG_CONFIG_HOME"); configHome != "" && filepath.IsAbs(configHome) {
+		return configHome, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, fmt.Errorf("cannot locate the current user's home directory: %w", err)
+		return "", fmt.Errorf("cannot locate the current user's home directory: %w", err)
 	}
-	configHome := os.Getenv("XDG_CONFIG_HOME")
-	if configHome == "" || !filepath.IsAbs(configHome) {
-		configHome = filepath.Join(home, ".config")
+	return filepath.Join(home, ".config"), nil
+}
+
+func browserIsPresent(configHome, dir string, executables []string) bool {
+	if _, err := os.Stat(filepath.Join(configHome, dir)); err == nil {
+		return true
+	}
+	for _, executable := range executables {
+		if _, err := exec.LookPath(executable); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// nativeHostManifestPaths возвращает файлы манифестов Native Messaging.
+// При установке берутся только найденные браузеры; если не найден ни один,
+// манифест пишется для всех известных путей, чтобы заработать после первого
+// запуска браузера. При удалении возвращаются все пути.
+func nativeHostManifestPaths(all bool) ([]string, error) {
+	configHome, err := configHomeDir()
+	if err != nil {
+		return nil, err
 	}
 	manifestName := nativeHostName + ".json"
-	browsers := []string{
-		"google-chrome",
-		"google-chrome-for-testing",
-		"chromium",
-		"microsoft-edge",
-		filepath.Join("BraveSoftware", "Brave-Browser"),
-		"vivaldi",
+	paths := make([]string, 0, len(browserConfigDirs))
+	for _, browser := range browserConfigDirs {
+		if !all && !browserIsPresent(configHome, browser.Dir, browser.Executables) {
+			continue
+		}
+		paths = append(paths, filepath.Join(configHome, browser.Dir, "NativeMessagingHosts", manifestName))
 	}
-	paths := make([]string, 0, len(browsers))
-	for _, browser := range browsers {
-		paths = append(paths, filepath.Join(configHome, browser, "NativeMessagingHosts", manifestName))
+	if len(paths) == 0 && !all {
+		return nativeHostManifestPaths(true)
 	}
 	return paths, nil
 }
 
 func registerNativeHost(uninstall bool) error {
-	paths, err := nativeHostManifestPaths()
-	if err != nil {
-		return err
-	}
-
 	if uninstall {
+		paths, err := nativeHostManifestPaths(true)
+		if err != nil {
+			return err
+		}
 		removed := 0
 		for _, path := range paths {
 			if removeErr := os.Remove(path); removeErr == nil {
@@ -86,6 +123,10 @@ func registerNativeHost(uninstall bool) error {
 		return nil
 	}
 
+	paths, err := nativeHostManifestPaths(false)
+	if err != nil {
+		return err
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("cannot locate the native host: %w", err)
