@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Windows-версия
+    url: https://github.com/DanOrLove/AmneziaBrowserExtensionWindows
+    about: Репозиторий Amnezia Browser VPN для Windows 10/11.
+  - name: macOS-версия
+    url: https://github.com/DanOrLove/AmneziaBrowserExtensionMacOS
+    about: Репозиторий Amnezia Browser VPN для macOS 11+.
+  - name: Сообщить об уязвимости
+    url: https://github.com/DanOrLove/AmneziaBrowserExtensionLinux/security/policy
+    about: Приватный канал GitHub Security Advisories. Не публикуйте ключи и конфиги в открытых issue.
